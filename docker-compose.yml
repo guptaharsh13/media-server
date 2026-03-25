@@ -1,0 +1,252 @@
+services:
+  # ==============================================================
+  # MEDIA SERVER
+  # ==============================================================
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:latest
+    container_name: jellyfin
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_ROOT}/jellyfin:/config
+      - ${DATA_ROOT}/media:/data/media  # read-only access to organized media
+    ports:
+      - "8096:8096"   # Jellyfin Web UI → http://localhost:8096
+      - "7359:7359/udp" # local network discovery
+    # Hardware acceleration: not available on macOS Docker (runs in a Linux VM).
+    # If you move this stack to a Linux host with an Intel iGPU, uncomment:
+    #   devices:
+    #     - /dev/dri:/dev/dri
+    #   group_add:
+    #     - "109"  # `render` group GID — verify with: getent group render
+    restart: unless-stopped
+    networks:
+      - media_network
+    healthcheck:
+      test: curl -f http://localhost:8096/health || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ==============================================================
+  # AUTOMATION — *Arr Suite
+  # ==============================================================
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_ROOT}/radarr:/config
+      - ${DATA_ROOT}:/data  # full /data tree for hardlinks across torrents → media
+    ports:
+      - "7878:7878"   # Radarr Web UI → http://localhost:7878
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - prowlarr
+      - qbittorrent
+    healthcheck:
+      test: curl -f http://localhost:7878/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_ROOT}/sonarr:/config
+      - ${DATA_ROOT}:/data  # full /data tree for hardlinks across torrents → media
+    ports:
+      - "8989:8989"   # Sonarr Web UI → http://localhost:8989
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - prowlarr
+      - qbittorrent
+    healthcheck:
+      test: curl -f http://localhost:8989/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_ROOT}/prowlarr:/config
+    network_mode: "service:gluetun"
+    restart: unless-stopped
+    depends_on:
+      gluetun:
+        condition: service_healthy
+      flaresolverr:
+        condition: service_started
+    healthcheck:
+      test: curl -f http://localhost:9696/ping || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: bazarr
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_ROOT}/bazarr:/config
+      - ${DATA_ROOT}:/data  # needs media access for subtitle file placement
+    ports:
+      - "6767:6767"   # Bazarr Web UI → http://localhost:6767
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - radarr
+      - sonarr
+    healthcheck:
+      test: curl -f http://localhost:6767/api/system/health || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # ==============================================================
+  # MEDIA REQUESTS
+  # ==============================================================
+  jellyseerr:
+    image: fallenbagel/jellyseerr:latest
+    container_name: jellyseerr
+    environment:
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_ROOT}/jellyseerr:/app/config
+    ports:
+      - "5055:5055"   # Jellyseerr Web UI → http://localhost:5055
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - jellyfin
+      - radarr
+      - sonarr
+    healthcheck:
+      test: wget -q --spider http://localhost:5055/api/v1/status || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ==============================================================
+  # VPN TUNNEL — all torrent/indexer traffic routed through PIA
+  # ==============================================================
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=private internet access
+      - OPENVPN_USER=${PIA_USER}
+      - OPENVPN_PASSWORD=${PIA_PASSWORD}
+      - SERVER_REGIONS=${PIA_REGION}
+      - VPN_PORT_FORWARDING=on
+      - FIREWALL_OUTBOUND_SUBNETS=${LAN_SUBNET}
+      - DNS_UPSTREAM_RESOLVER_TYPE=plain
+      - DNS_UPSTREAM_PLAIN_ADDRESSES=1.1.1.1:53,8.8.8.8:53
+      - BLOCK_MALICIOUS=off
+      - TZ=${TZ}
+    volumes:
+      - ./config/gluetun:/gluetun
+    ports:
+      - "8080:8080"     # qBittorrent Web UI → http://localhost:8080
+      - "9696:9696"     # Prowlarr Web UI   → http://localhost:9696
+      - "8191:8191"     # FlareSolverr API  → http://localhost:8191
+    restart: unless-stopped
+    networks:
+      - media_network
+    healthcheck:
+      test: wget -q -O /dev/null http://127.0.0.1:9999 || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ==============================================================
+  # DOWNLOAD CLIENT (routed through Gluetun VPN)
+  # ==============================================================
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+      - WEBUI_PORT=8080
+    volumes:
+      - ${CONFIG_ROOT}/qbittorrent:/config
+      - ${DATA_ROOT}:/data  # full /data tree — downloads land in /data/torrents
+    network_mode: "service:gluetun"
+    restart: unless-stopped
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    healthcheck:
+      test: curl -f http://localhost:8080 || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # ==============================================================
+  # CLOUDFLARE BYPASS (routed through Gluetun VPN)
+  # ==============================================================
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: flaresolverr
+    environment:
+      - LOG_LEVEL=info
+      - LOG_HTML=false
+      - TZ=${TZ}
+    network_mode: "service:gluetun"
+    restart: unless-stopped
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    healthcheck:
+      test: curl -f http://localhost:8191/health || exit 1
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+# ================================================================
+# NETWORK
+# ================================================================
+networks:
+  media_network:
+    driver: bridge
+    name: media_network
